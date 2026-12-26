@@ -1,0 +1,49 @@
+services:
+  nautilus-redis:
+    image: redis:7-alpine
+    container_name: nautilus-redis
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "1gb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - /app/nautilus-sim/data/redis:/data
+    networks:
+      - nautilus-net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  nautilus-sim:
+    build:
+      context: /app/nautilus-sim/source-code/deploy/home-intel-sim
+      dockerfile: Dockerfile
+    image: home-intel-nautilus-sim:2.0.0rc12
+    container_name: nautilus-sim
+    env_file:
+      - /app/nautilus-sim/.env
+    ports:
+      - "127.0.0.1:30090:30090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - /app/nautilus-sim/data/catalog:/data/catalog
+      - /app/nautilus-sim/data/ledger:/data/ledger
+      - /app/nautilus-sim/data/logs:/data/logs
+    depends_on:
+      nautilus-redis:
+        condition: service_healthy
+    networks:
+      - nautilus-net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:30090/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 25s
+
+networks:
+  nautilus-net:
+    name: nautilus-net
+    driver: bridge

@@ -22,11 +22,139 @@ from sim_service.security import SimApiError
 logger = logging.getLogger("sim_service.sandbox_runner")
 
 BINANCE_REST_BASE = "https://fapi.binance.com"
-BINANCE_WS_URL = (
-    "wss://fstream.binance.com/stream?streams="
-    "btcusdt@depth20@100ms/btcusdt@aggTrade/btcusdt@kline_1m/"
-    "btcusdt@kline_3m/btcusdt@kline_15m/btcusdt@markPrice@1s"
+# Binance USD-M routes depth streams under /public/stream and market streams under /market/stream.
+# The combined /stream path silently drops markPrice, aggTrade, and kline channels.
+BINANCE_DEPTH_WS_URL = (
+    "wss://fstream.binance.com/public/stream?streams=btcusdt@depth20@100ms"
 )
+BINANCE_MARKET_WS_URL = (
+    "wss://fstream.binance.com/market/stream?streams="
+    "btcusdt@markPrice@1s/btcusdt@aggTrade/"
+    "btcusdt@kline_1m/btcusdt@kline_3m/btcusdt@kline_15m"
+)
+BINANCE_WS_URL = BINANCE_MARKET_WS_URL
+
+CHANNEL_STALE_THRESHOLDS_SEC: dict[str, float] = {
+    "depth": 10.0,
+    "mark_price": 10.0,
+    "agg_trade": 30.0,
+    "kline_1m": 15.0,
+    "kline_3m": 15.0,
+    "kline_15m": 15.0,
+}
+
+CHANNEL_GROUPS: dict[str, str] = {
+    "depth": "public_depth",
+    "mark_price": "market_stream",
+    "agg_trade": "market_stream",
+    "kline_1m": "market_stream",
+    "kline_3m": "market_stream",
+    "kline_15m": "market_stream",
+}
+
+FRESH_PRICE_SOURCES = frozenset({"mark_price", "depth_mid_fallback", "agg_trade_fallback"})
+
+
+@dataclass
+class ChannelState:
+    """Tracks per-channel clock, latency, ordering, and post-reconnect freshness."""
+
+    name: str
+    stream_group: str
+    stale_threshold_sec: float
+    connected: bool = False
+    source: str | None = None
+    last_event_ts_ms: int | None = None
+    last_recv_ts_ns: int | None = None
+    event_count: int = 0
+    out_of_order_count: int = 0
+    stale_dropped_count: int = 0
+    last_lag_ms: int | None = None
+    max_lag_ms: int | None = None
+    reconnect_count: int = 0
+    needs_fresh_after_reconnect: bool = False
+
+    def record_event(
+        self,
+        event_ms: int | None,
+        now_ns: int,
+        *,
+        source: str,
+        reject_stale: bool = False,
+    ) -> bool:
+        ev_ms = int(event_ms) if event_ms is not None else int(now_ns // 1_000_000)
+        if self.last_event_ts_ms is not None and ev_ms < self.last_event_ts_ms:
+            self.out_of_order_count += 1
+            return False
+
+        age = (now_ns / 1e9) - (ev_ms / 1000.0)
+        if (reject_stale or self.needs_fresh_after_reconnect) and age > self.stale_threshold_sec:
+            self.stale_dropped_count += 1
+            return False
+
+        lag_ms = int(now_ns // 1_000_000) - ev_ms
+        self.last_event_ts_ms = ev_ms
+        self.last_recv_ts_ns = now_ns
+        self.event_count += 1
+        self.source = source
+        self.last_lag_ms = lag_ms
+        self.max_lag_ms = lag_ms if self.max_lag_ms is None else max(self.max_lag_ms, lag_ms)
+        self.needs_fresh_after_reconnect = False
+        return True
+
+    def age_sec(self, now_ns: int | None = None) -> float | None:
+        if self.last_event_ts_ms is None:
+            return None
+        ref_ns = time.time_ns() if now_ns is None else now_ns
+        return round(max(0.0, (ref_ns / 1e9) - (self.last_event_ts_ms / 1000.0)), 3)
+
+    def raw_age_sec(self, now_ns: int | None = None) -> float | None:
+        if self.last_event_ts_ms is None:
+            return None
+        ref_ns = time.time_ns() if now_ns is None else now_ns
+        return (ref_ns / 1e9) - (self.last_event_ts_ms / 1000.0)
+
+    def is_fresh(self, now_ns: int | None = None) -> bool:
+        age = self.raw_age_sec(now_ns)
+        if age is None:
+            return False
+        return -5.0 <= age <= self.stale_threshold_sec
+
+    def to_dict(self, now_ns: int | None = None) -> dict[str, Any]:
+        ts_utc = (
+            datetime.fromtimestamp(self.last_event_ts_ms / 1000.0, timezone.utc).isoformat()
+            if self.last_event_ts_ms is not None
+            else None
+        )
+        return {
+            "stream_group": self.stream_group,
+            "connected": self.connected,
+            "source": self.source,
+            "fresh": self.is_fresh(now_ns),
+            "stale_threshold_sec": self.stale_threshold_sec,
+            "age_sec": self.age_sec(now_ns),
+            "last_event_ts_utc": ts_utc,
+            "last_event_ts_ms": self.last_event_ts_ms,
+            "event_count": self.event_count,
+            "out_of_order_count": self.out_of_order_count,
+            "stale_dropped_count": self.stale_dropped_count,
+            "last_lag_ms": self.last_lag_ms,
+            "max_lag_ms": self.max_lag_ms,
+            "reconnect_count": self.reconnect_count,
+        }
+
+
+def _classify_stream_channel(stream: str) -> str | None:
+    if "depth20" in stream:
+        return "depth"
+    if "markPrice" in stream:
+        return "mark_price"
+    if "aggTrade" in stream:
+        return "agg_trade"
+    for interval in ("1m", "3m", "15m"):
+        if f"kline_{interval}" in stream:
+            return f"kline_{interval}"
+    return None
 PRICE_TICK = Decimal("0.10")
 QTY_STEP = Decimal("0.001")
 FUNDING_HOURS_UTC = (0, 8, 16)
@@ -241,6 +369,26 @@ class SandboxRunner:
 
         # Live market data state
         self.ws_connected: bool = False
+        self._ws_group_connected: dict[str, bool] = {
+            "public_depth": False,
+            "market_stream": False,
+        }
+        self._ws_group_reconnects: dict[str, int] = {
+            "public_depth": 0,
+            "market_stream": 0,
+        }
+        self._ws_group_seen_connect: dict[str, bool] = {
+            "public_depth": False,
+            "market_stream": False,
+        }
+        self.channels: dict[str, ChannelState] = {
+            name: ChannelState(
+                name=name,
+                stream_group=CHANNEL_GROUPS[name],
+                stale_threshold_sec=threshold,
+            )
+            for name, threshold in CHANNEL_STALE_THRESHOLDS_SEC.items()
+        }
         self.bids: list[tuple[Decimal, Decimal]] = []
         self.asks: list[tuple[Decimal, Decimal]] = []
         self.last_trade_price: Decimal | None = None
@@ -251,6 +399,8 @@ class SandboxRunner:
         self.last_init_ts_ns: int = 0
         self.last_event_ts_utc: str | None = None
         self._stop_event = asyncio.Event()
+        self._depth_task: asyncio.Task[None] | None = None
+        self._market_task: asyncio.Task[None] | None = None
         self._feed_task: asyncio.Task[None] | None = None
 
     def _init_nautilus_sandbox_config(self) -> Any:
@@ -282,36 +432,145 @@ class SandboxRunner:
     def _touch_event(self, event_ms: int | None = None) -> None:
         now_ns = time.time_ns()
         ev_ns = (int(event_ms) * 1_000_000) if event_ms else now_ns
-        self.last_event_ts_ns = ev_ns
+        if ev_ns >= self.last_event_ts_ns:
+            self.last_event_ts_ns = ev_ns
+            self.last_event_ts_utc = datetime.fromtimestamp(ev_ns / 1e9, timezone.utc).isoformat()
         self.last_init_ts_ns = now_ns
-        self.last_event_ts_utc = datetime.fromtimestamp(ev_ns / 1e9, timezone.utc).isoformat()
 
-    def feed_age_sec(self) -> float | None:
+    def _set_group_connected(self, group: str, connected: bool, *, is_reconnect: bool = False) -> None:
+        self._ws_group_connected[group] = connected
+        self.ws_connected = all(self._ws_group_connected.values())
+        for ch in self.channels.values():
+            if ch.stream_group != group:
+                continue
+            ch.connected = connected
+            if not connected:
+                ch.needs_fresh_after_reconnect = True
+            elif is_reconnect:
+                ch.reconnect_count += 1
+                ch.needs_fresh_after_reconnect = True
+
+    def is_mark_price_fresh(self, now_ns: int | None = None) -> bool:
+        return (
+            self.mark_price is not None
+            and self.mark_price > Decimal("0")
+            and self.channels["mark_price"].is_fresh(now_ns)
+        )
+
+    def is_depth_fresh(self, now_ns: int | None = None) -> bool:
+        return bool(self.bids and self.asks and self.channels["depth"].is_fresh(now_ns))
+
+    def resolve_reference_price(self, now_ns: int | None = None) -> tuple[Decimal | None, str | None, bool]:
+        """Return (price, price_source, is_fresh_mark) without masking stale mark data."""
+        if self.is_mark_price_fresh(now_ns):
+            return self.mark_price, "mark_price", True
+        if self.is_depth_fresh(now_ns):
+            return (self.bids[0][0] + self.asks[0][0]) / Decimal("2"), "depth_mid_fallback", False
+        if (
+            self.last_trade_price is not None
+            and self.last_trade_price > Decimal("0")
+            and self.channels["agg_trade"].is_fresh(now_ns)
+        ):
+            return self.last_trade_price, "agg_trade_fallback", False
+        if self.mark_price is not None and self.mark_price > Decimal("0"):
+            return self.mark_price, "stale_mark_price", False
+        if self.bids and self.asks:
+            return (self.bids[0][0] + self.asks[0][0]) / Decimal("2"), "stale_depth_mid", False
+        if self.last_trade_price is not None and self.last_trade_price > Decimal("0"):
+            return self.last_trade_price, "stale_agg_trade", False
+        return None, None, False
+
+    def feed_age_sec(self, now_ns: int | None = None) -> float | None:
+        ref_ns = time.time_ns() if now_ns is None else now_ns
+        ages = [
+            age
+            for name in ("mark_price", "depth")
+            if (age := self.channels[name].age_sec(ref_ns)) is not None
+        ]
+        if ages:
+            return max(ages)
         if self.last_event_ts_ns <= 0:
             return None
-        return round(max(0.0, (time.time_ns() - self.last_event_ts_ns) / 1e9), 3)
+        return round(max(0.0, (ref_ns - self.last_event_ts_ns) / 1e9), 3)
+
+    def feed_health_summary(self, now_ns: int | None = None) -> dict[str, Any]:
+        ref_ns = time.time_ns() if now_ns is None else now_ns
+        mark_ch = self.channels["mark_price"]
+        depth_ch = self.channels["depth"]
+        mark_fresh = self.is_mark_price_fresh(ref_ns)
+        depth_fresh = self.is_depth_fresh(ref_ns)
+        _price, price_source, _is_fresh_mark = self.resolve_reference_price(ref_ns)
+
+        reasons: list[str] = []
+        if not self._ws_group_connected["public_depth"]:
+            reasons.append("public_depth_disconnected")
+        if not self._ws_group_connected["market_stream"]:
+            reasons.append("market_stream_disconnected")
+        if not mark_fresh:
+            reasons.append("mark_price_missing" if mark_ch.last_event_ts_ms is None else "mark_price_stale")
+        if not depth_fresh:
+            reasons.append("depth_missing" if depth_ch.last_event_ts_ms is None else "depth_stale")
+
+        if not any(self._ws_group_connected.values()):
+            feed_status = "disconnected"
+        elif self.ws_connected and mark_fresh and depth_fresh:
+            feed_status = "healthy"
+        else:
+            feed_status = "degraded"
+
+        mark_ts_utc = (
+            datetime.fromtimestamp(mark_ch.last_event_ts_ms / 1000.0, timezone.utc).isoformat()
+            if mark_ch.last_event_ts_ms is not None
+            else None
+        )
+        return {
+            "feed_healthy": feed_status == "healthy",
+            "feed_status": feed_status,
+            "feed_degraded_reasons": reasons,
+            "price_source": price_source,
+            "mark_price_fresh": mark_fresh,
+            "mark_price_age_sec": mark_ch.age_sec(ref_ns),
+            "mark_price_ts_utc": mark_ts_utc,
+            "depth_fresh": depth_fresh,
+            "depth_age_sec": depth_ch.age_sec(ref_ns),
+            "ws_connections": {
+                group: {
+                    "connected": self._ws_group_connected[group],
+                    "reconnect_count": self._ws_group_reconnects[group],
+                }
+                for group in ("public_depth", "market_stream")
+            },
+            "channels": {name: ch.to_dict(ref_ns) for name, ch in self.channels.items()},
+        }
 
     def current_ref_price(self) -> Decimal | None:
-        if self.mark_price is not None and self.mark_price > Decimal("0"):
-            return self.mark_price
-        if self.bids and self.asks:
-            return (self.bids[0][0] + self.asks[0][0]) / Decimal("2")
-        return self.last_trade_price
+        return self.resolve_reference_price()[0]
 
     async def start(self) -> None:
         self._stop_event.clear()
         await self._warmup_rest()
-        self._feed_task = asyncio.create_task(self._run_ws_loop(), name="binance-public-ws")
+        self._depth_task = asyncio.create_task(
+            self._run_ws_loop("public_depth", BINANCE_DEPTH_WS_URL),
+            name="binance-public-depth-ws",
+        )
+        self._market_task = asyncio.create_task(
+            self._run_ws_loop("market_stream", BINANCE_MARKET_WS_URL),
+            name="binance-market-stream-ws",
+        )
+        self._feed_task = self._market_task
 
     async def stop(self) -> None:
         self._stop_event.set()
-        if self._feed_task is not None:
-            self._feed_task.cancel()
-            try:
-                await self._feed_task
-            except asyncio.CancelledError:
-                pass
-            self._feed_task = None
+        for task in (self._depth_task, self._market_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._depth_task = None
+        self._market_task = None
+        self._feed_task = None
 
     async def _warmup_rest(self) -> None:
         try:
@@ -320,50 +579,59 @@ class SandboxRunner:
                     client.get(f"{BINANCE_REST_BASE}/fapi/v1/depth", params={"symbol": "BTCUSDT", "limit": 20}),
                     client.get(f"{BINANCE_REST_BASE}/fapi/v1/premiumIndex", params={"symbol": "BTCUSDT"}),
                 )
+                now_ns = time.time_ns()
                 if depth_resp.status_code == 200:
                     d = depth_resp.json()
-                    self.bids = [(Decimal(p), Decimal(q)) for p, q in d.get("bids", [])[:20]]
-                    self.asks = [(Decimal(p), Decimal(q)) for p, q in d.get("asks", [])[:20]]
-                    self._touch_event(d.get("E") or d.get("T"))
+                    ev_ms = d.get("E") or d.get("T")
+                    if self.channels["depth"].record_event(ev_ms, now_ns, source="rest_warmup"):
+                        self.bids = [(Decimal(p), Decimal(q)) for p, q in d.get("bids", [])[:20]]
+                        self.asks = [(Decimal(p), Decimal(q)) for p, q in d.get("asks", [])[:20]]
+                        self._touch_event(ev_ms)
                 if prem_resp.status_code == 200:
                     p = prem_resp.json()
-                    if p.get("markPrice"):
-                        self.mark_price = Decimal(str(p["markPrice"]))
-                    if p.get("lastFundingRate"):
-                        self.funding_rate = Decimal(str(p["lastFundingRate"]))
-                    self._touch_event(p.get("time"))
+                    ev_ms = p.get("time")
+                    if self.channels["mark_price"].record_event(ev_ms, now_ns, source="rest_warmup"):
+                        if p.get("markPrice"):
+                            self.mark_price = Decimal(str(p["markPrice"]))
+                        if p.get("lastFundingRate"):
+                            self.funding_rate = Decimal(str(p["lastFundingRate"]))
+                        self._touch_event(ev_ms)
             logger.info("Warmed up BTCUSDT public REST snapshot mark=%s", self.mark_price)
         except Exception as exc:
             logger.warning("REST warmup failed: %s", type(exc).__name__)
 
-    async def _run_ws_loop(self) -> None:
+    async def _run_ws_loop(self, group: str, url: str) -> None:
         backoff = 1.0
         while not self._stop_event.is_set():
             try:
                 async with websockets.connect(
-                    BINANCE_WS_URL,
+                    url,
                     ping_interval=20,
                     ping_timeout=20,
                     close_timeout=5,
                     max_size=2**22,
                 ) as ws:
-                    self.ws_connected = True
+                    is_reconnect = self._ws_group_seen_connect[group]
+                    self._ws_group_seen_connect[group] = True
+                    if is_reconnect:
+                        self._ws_group_reconnects[group] += 1
+                    self._set_group_connected(group, True, is_reconnect=is_reconnect)
                     backoff = 1.0
-                    logger.info("Connected to Binance USD-M public WebSocket stream")
+                    logger.info("Connected to Binance USD-M %s stream (reconnect=%s)", group, is_reconnect)
                     async for raw in ws:
                         if self._stop_event.is_set():
                             break
-                        await self._handle_ws_message(raw)
+                        await self._handle_ws_message(raw, group=group)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                self.ws_connected = False
-                logger.warning("Binance WS disconnected (%s); reconnecting in %.1fs", type(exc).__name__, backoff)
+                self._set_group_connected(group, False)
+                logger.warning("Binance %s WS disconnected (%s); reconnecting in %.1fs", group, type(exc).__name__, backoff)
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2.0, 15.0)
-        self.ws_connected = False
+        self._set_group_connected(group, False)
 
-    async def _handle_ws_message(self, raw: str | bytes) -> None:
+    async def _handle_ws_message(self, raw: str | bytes, *, group: str | None = None) -> None:
         try:
             msg = json.loads(raw)
         except ValueError:
@@ -372,25 +640,35 @@ class SandboxRunner:
         data = msg.get("data") or {}
         if not isinstance(data, dict):
             return
+        channel_name = _classify_stream_channel(stream)
+        if channel_name is None:
+            return
 
         event_ms = data.get("E") or data.get("T")
+        now_ns = time.time_ns()
         async with self._lock:
-            if "depth20" in stream:
+            ch = self.channels[channel_name]
+            if group is not None and ch.stream_group != group:
+                return
+            if not ch.record_event(event_ms, now_ns, source="ws", reject_stale=ch.needs_fresh_after_reconnect):
+                return
+
+            if channel_name == "depth":
                 bids = data.get("b") or data.get("bids") or []
                 asks = data.get("a") or data.get("asks") or []
                 if bids:
                     self.bids = [(Decimal(p), Decimal(q)) for p, q in bids[:20]]
                 if asks:
                     self.asks = [(Decimal(p), Decimal(q)) for p, q in asks[:20]]
-            elif "aggTrade" in stream:
+            elif channel_name == "agg_trade":
                 if data.get("p"):
                     self.last_trade_price = Decimal(str(data["p"]))
-            elif "markPrice" in stream:
+            elif channel_name == "mark_price":
                 if data.get("p"):
                     self.mark_price = Decimal(str(data["p"]))
                 if data.get("r"):
                     self.funding_rate = Decimal(str(data["r"]))
-            elif "kline_" in stream:
+            elif channel_name.startswith("kline_"):
                 k = data.get("k") or {}
                 interval = str(k.get("i") or "")
                 if interval:
@@ -408,8 +686,8 @@ class SandboxRunner:
             await self._on_market_update_locked()
 
     async def _on_market_update_locked(self) -> None:
-        ref = self.current_ref_price()
-        if ref is None or ref <= Decimal("0"):
+        ref, price_source, _is_fresh_mark = self.resolve_reference_price()
+        if ref is None or ref <= Decimal("0") or price_source not in FRESH_PRICE_SOURCES:
             return
 
         # 1. Accrue 8h funding boundaries on open positions
@@ -467,9 +745,13 @@ class SandboxRunner:
                     asks=self.asks,
                     fallback_price=ref,
                 )
+                prot_oid = (pos.stop_order_id if hit_stop else pos.tp_order_id) or f"prot-{uuid4().hex[:12]}"
+                existing_prot = self.ledger.get_order(prot_oid)
+                if existing_prot is not None and existing_prot.get("status") == "FILLED":
+                    continue
                 synth = RestingOrder(
-                    client_order_id=(pos.stop_order_id if hit_stop else pos.tp_order_id) or f"prot-{uuid4().hex[:12]}",
-                    venue_order_id=f"SIM-{uuid4().hex[:10].upper()}",
+                    client_order_id=prot_oid,
+                    venue_order_id=(existing_prot.get("venue_order_id") if existing_prot else None) or f"SIM-{uuid4().hex[:10].upper()}",
                     symbol=symbol,
                     side=close_side,
                     order_type="STOP_MARKET" if hit_stop else "TAKE_PROFIT_MARKET",
@@ -534,7 +816,7 @@ class SandboxRunner:
             if existing is not None:
                 return {"idempotent": True, "order": existing}
 
-            mkt_ref = self.current_ref_price()
+            mkt_ref, _price_source, is_fresh_mark = self.resolve_reference_price()
             if mkt_ref is None or mkt_ref <= Decimal("0"):
                 raise SimApiError(503, "market_data_unavailable", "Live BTCUSDT price feed is not ready yet.")
 
@@ -542,6 +824,11 @@ class SandboxRunner:
             assert ref_price is not None
             equity, _unr, _used, avail = self._compute_equity_and_margin_locked()
             pos = self.positions.get(symbol_u)
+            is_closing = reduce_only or (
+                pos is not None
+                and pos.side != side_u
+                and quantity <= pos.quantity
+            )
             eff_lev = validate_pre_trade_risk(
                 side=side_u,
                 order_type=otype_u,
@@ -559,6 +846,14 @@ class SandboxRunner:
 
             if reduce_only and (pos is None or pos.side == side_u):
                 raise SimApiError(400, "no_position_to_reduce", "No opposite open position to reduce.")
+
+            # Block risk-increasing orders when mark price is stale; always allow risk-reducing closes.
+            if not is_closing and not is_fresh_mark:
+                raise SimApiError(
+                    503,
+                    "stale_mark_price",
+                    "Mark price feed is stale or unavailable; risk-increasing orders are blocked.",
+                )
 
             venue_order_id = f"SIM-{uuid4().hex[:10].upper()}"
             order = RestingOrder(
@@ -733,6 +1028,7 @@ class SandboxRunner:
                 pos.stop_price = order.stop_price
             if order.take_profit_price is not None:
                 pos.take_profit_price = order.take_profit_price
+            self._sync_protective_orders(pos)
             self.balance_usdt -= commission
             self.ledger.set_account_state(self.balance_usdt, self.realized_pnl_usdt)
             return None
@@ -799,12 +1095,19 @@ class SandboxRunner:
         self.ledger.insert_trade(trade_record)
 
         if close_qty >= pos.quantity:
-            self._cancel_protective_orders(pos)
+            # Preserve FILLED status on a triggered protective order; cancel only its sibling.
+            triggered_prot_id = (
+                order.client_order_id if close_reason in ("stop_loss", "take_profit") else None
+            )
+            if triggered_prot_id is not None:
+                self.open_orders.pop(triggered_prot_id, None)
+            self._cancel_protective_orders(pos, exclude_order_id=triggered_prot_id)
             self.positions.pop(order.symbol, None)
         else:
             pos.quantity -= close_qty
             pos.entry_commission_usdt -= entry_comm_share
             pos.funding_usdt -= funding_share
+            self._sync_protective_orders(pos)
 
         # Non-blocking GBrain sim-domain sync
         asyncio.create_task(self._sync_trade_to_gbrain(trade_record))
@@ -859,9 +1162,58 @@ class SandboxRunner:
             }
         )
 
-    def _cancel_protective_orders(self, pos: OpenPosition) -> None:
+    def _sync_protective_orders(self, pos: OpenPosition) -> None:
+        prot_side = "SELL" if pos.side == "BUY" else "BUY"
+        specs = (
+            ("stop_order_id", f"sl-{pos.trade_id}", "STOP_MARKET", pos.stop_price),
+            ("tp_order_id", f"tp-{pos.trade_id}", "TAKE_PROFIT_MARKET", pos.take_profit_price),
+        )
+        for attr, default_oid, order_type, trigger in specs:
+            if trigger is None:
+                continue
+            oid = getattr(pos, attr) or default_oid
+            setattr(pos, attr, oid)
+            ro = self.open_orders.get(oid)
+            if ro is None:
+                self._register_protective_order(
+                    order_id=oid,
+                    symbol=pos.symbol,
+                    side=prot_side,
+                    order_type=order_type,
+                    qty=pos.quantity,
+                    trigger=trigger,
+                    leverage=pos.leverage,
+                    thesis_ref=pos.thesis_ref,
+                    thesis_fact_id=pos.thesis_fact_id,
+                )
+                continue
+            ro.quantity = pos.quantity
+            if order_type == "STOP_MARKET":
+                ro.stop_price = trigger
+            else:
+                ro.take_profit_price = trigger
+            self.ledger.upsert_order(
+                {
+                    "client_order_id": ro.client_order_id,
+                    "venue_order_id": ro.venue_order_id,
+                    "symbol": ro.symbol,
+                    "side": ro.side,
+                    "order_type": ro.order_type,
+                    "quantity": ro.quantity,
+                    "stop_price": ro.stop_price,
+                    "take_profit_price": ro.take_profit_price,
+                    "leverage": ro.leverage,
+                    "reduce_only": True,
+                    "status": "OPEN",
+                    "expected_price": trigger,
+                    "caller_id": ro.caller_id,
+                    "created_at_utc": ro.created_at_utc,
+                }
+            )
+
+    def _cancel_protective_orders(self, pos: OpenPosition, *, exclude_order_id: str | None = None) -> None:
         for oid in (pos.stop_order_id, pos.tp_order_id):
-            if not oid:
+            if not oid or oid == exclude_order_id:
                 continue
             ro = self.open_orders.pop(oid, None)
             if ro is not None:
@@ -983,12 +1335,14 @@ class SandboxRunner:
             "max_leverage": float(self.settings.max_leverage),
             "max_risk_pct": float(self.settings.max_risk_pct),
             "mark_price": fmt_dec(ref) if ref > 0 else None,
+            "last_trade_price": fmt_dec(self.last_trade_price) if self.last_trade_price else None,
             "best_bid": fmt_dec(self.bids[0][0]) if self.bids else None,
             "best_ask": fmt_dec(self.asks[0][0]) if self.asks else None,
             "funding_rate": fmt_dec(self.funding_rate),
             "feed_age_sec": self.feed_age_sec(),
             "last_event_ts_utc": self.last_event_ts_utc,
             "ws_connected": self.ws_connected,
+            **self.feed_health_summary(),
             "positions": positions,
             "open_orders": open_orders,
         }

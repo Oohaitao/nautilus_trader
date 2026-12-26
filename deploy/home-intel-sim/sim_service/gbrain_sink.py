@@ -9,6 +9,7 @@ from uuid import NAMESPACE_URL, uuid5
 import httpx
 
 from sim_service.config import SIM_GBRAIN_SCOPE
+from sim_service.ledger import fmt_dec
 
 logger = logging.getLogger("sim_service.gbrain_sink")
 
@@ -48,10 +49,10 @@ def is_counterexample_trade(trade: dict[str, Any]) -> bool:
 def format_trade_review_en(trade: dict[str, Any]) -> str:
     """Concise pure-English structured trade review for GBrain storage."""
     lines = [
-        f"SIM_TRADE_REVIEW id={trade['trade_id']} symbol={trade['symbol']} side={trade['side']} leverage={trade['leverage']}x",
-        f"entry_expected={trade['expected_price']} entry_fill={trade['avg_fill_price']} exit={trade['exit_price']} qty={trade['quantity']}",
-        f"costs: slippage_bps={trade['slippage_bps']} commission_usdt={trade['commission_usdt']} funding_usdt={trade['funding_usdt']}",
-        f"pnl: gross_usdt={trade['gross_pnl_usdt']} net_usdt={trade['net_pnl_usdt']} mae_pct={trade['mae_pct']} mfe_pct={trade['mfe_pct']}",
+        f"SIM_TRADE_REVIEW id={trade['trade_id']} symbol={trade['symbol']} side={trade['side']} leverage={fmt_dec(trade['leverage'])}x",
+        f"entry_expected={fmt_dec(trade['expected_price'])} entry_fill={fmt_dec(trade['avg_fill_price'])} exit={fmt_dec(trade['exit_price'])} qty={fmt_dec(trade['quantity'])}",
+        f"costs: slippage_bps={fmt_dec(trade['slippage_bps'])} commission_usdt={fmt_dec(trade['commission_usdt'])} funding_usdt={fmt_dec(trade['funding_usdt'])}",
+        f"pnl: gross_usdt={fmt_dec(trade['gross_pnl_usdt'])} net_usdt={fmt_dec(trade['net_pnl_usdt'])} mae_pct={fmt_dec(trade['mae_pct'])} mfe_pct={fmt_dec(trade['mfe_pct'])}",
         f"outcome: close_reason={trade['close_reason']} attribution={trade['attribution_bucket']}",
     ]
     if trade.get("thesis_ref"):
@@ -117,6 +118,8 @@ class GBrainSimSink:
         request_id = str(uuid5(NAMESPACE_URL, f"nautilus-sim:trade:{trade_id}"))
         payload = {
             "scope": scope,
+            "kind": "fact",
+            "visibility": scope["visibility"],
             "request_id": request_id,
             "reconcile": False,
             "entity": scope["entity"],
@@ -170,3 +173,38 @@ class GBrainSimSink:
         except Exception as exc:
             logger.warning("GBrain utility report failed trade=%s err=%s", trade_id, type(exc).__name__)
             return "pending"
+
+    def check_trade_review(self, trade_id: str) -> dict[str, Any]:
+        """Read back write commitment status for a sim trade review under the same 5D scope."""
+        scope = assert_sim_scope(self.scope)
+        request_id = str(uuid5(NAMESPACE_URL, f"nautilus-sim:trade:{trade_id}"))
+        payload = {"scope": scope, "request_id": request_id}
+        try:
+            resp = self._post("/internal/v1/memories/writes/check", payload)
+            if resp.status_code != 200:
+                return {"ok": False, "request_id": request_id, "error": f"http_{resp.status_code}"}
+            data = resp.json()
+            return {"ok": bool(data.get("ok", True)), "request_id": request_id, **data}
+        except Exception as exc:
+            return {"ok": False, "request_id": request_id, "error": type(exc).__name__}
+
+    def withdraw_trade_review(self, fact_id: str | int, reason: str = "withdrawn") -> dict[str, Any]:
+        """Withdraw a sim-domain trade review fact under the same 5D scope."""
+        scope = assert_sim_scope(self.scope)
+        fid = str(fact_id)
+        request_id = str(uuid5(NAMESPACE_URL, f"nautilus-sim:withdraw:{fid}:{reason}"))
+        payload = {
+            "scope": scope,
+            "fact_id": fid,
+            "request_id": request_id,
+            "reason": reason,
+            "semantic_review": False,
+        }
+        try:
+            resp = self._post("/internal/v1/memories/withdraw", payload)
+            if resp.status_code != 200:
+                return {"ok": False, "request_id": request_id, "error": f"http_{resp.status_code}"}
+            data = resp.json()
+            return {"ok": bool(data.get("ok", True)), "request_id": request_id, **data}
+        except Exception as exc:
+            return {"ok": False, "request_id": request_id, "error": type(exc).__name__}

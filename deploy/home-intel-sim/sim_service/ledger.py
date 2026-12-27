@@ -170,6 +170,9 @@ class SimLedger:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(client_order_id) DO UPDATE SET
                     venue_order_id = COALESCE(excluded.venue_order_id, orders.venue_order_id),
+                    quantity = CASE WHEN orders.status = 'OPEN' AND excluded.status = 'OPEN' THEN excluded.quantity ELSE orders.quantity END,
+                    stop_price = CASE WHEN orders.status = 'OPEN' AND excluded.status = 'OPEN' THEN COALESCE(excluded.stop_price, orders.stop_price) ELSE orders.stop_price END,
+                    take_profit_price = CASE WHEN orders.status = 'OPEN' AND excluded.status = 'OPEN' THEN COALESCE(excluded.take_profit_price, orders.take_profit_price) ELSE orders.take_profit_price END,
                     status = excluded.status,
                     expected_price = COALESCE(excluded.expected_price, orders.expected_price),
                     avg_fill_price = COALESCE(excluded.avg_fill_price, orders.avg_fill_price),
